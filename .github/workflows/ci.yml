@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+      - name: Check syntax
+        run: for f in src/*.php templates/*.php public/index.php bin/promptbook tests/*.php; do php -l "$f" > /dev/null || exit 1; done
+      - run: composer validate --strict
+      - run: php tests/run.php
+      - name: Start the server and load the pages
+        env:
+          PROMPTBOOK_DB: ${{ runner.temp }}/smoke.sqlite
+        run: |
+          php bin/promptbook serve --port 8080 &
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8080/ > /dev/null && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8080/ | grep -q "Code review"
+          curl -fs http://127.0.0.1:8080/p/code-review | grep -q 'data-var="diff"'
+          curl -fs http://127.0.0.1:8080/app.css | grep -q -- "--accent"
+          curl -fs -X POST -d '{"variables":{"language":"Go","diff":"x"}}' http://127.0.0.1:8080/api/prompts/code-review/render | grep -q '"missing": \[\]'
