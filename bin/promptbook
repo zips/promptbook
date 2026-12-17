@@ -1,0 +1,198 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+use Promptbook\Template;
+use Promptbook\ValidationError;
+
+const USAGE = <<<'TXT'
+Usage: promptbook COMMAND [options]
+
+  serve [--host 127.0.0.1] [--port 8080]   open the prompt library in your browser
+  list [SEARCH]                            list prompts: slug, version, variables, title
+  get SLUG [--var NAME=VALUE]... [--var-file NAME=PATH]... [--version N] [--allow-missing]
+                                           print a prompt with its variables filled in
+                                           (exit 1 if a variable is left empty)
+  export [FILE]                            write every prompt and version as JSON
+  import FILE                              add prompts from an export
+
+The library is in data/promptbook.sqlite, or in the file named by PROMPTBOOK_DB.
+
+TXT;
+
+/** @param list<string> $args */
+function main(array $args): int
+{
+    $command = array_shift($args) ?? 'help';
+    try {
+        return match ($command) {
+            'serve' => serve($args),
+            'list' => list_prompts($args),
+            'get' => get($args),
+            'export' => export($args),
+            'import' => import($args),
+            'help', '--help', '-h' => print_usage(),
+            default => fail("unknown command: $command"),
+        };
+    } catch (ValidationError $error) {
+        return fail($error->getMessage());
+    }
+}
+
+function print_usage(): int
+{
+    fwrite(STDOUT, USAGE);
+    return 0;
+}
+
+function fail(string $message, int $code = 2): int
+{
+    fwrite(STDERR, "promptbook: $message\n");
+    return $code;
+}
+
+/**
+ * @param list<string> $args
+ * @return array{0: list<string>, 1: array<string, list<string>>} positional arguments and repeated options
+ */
+function parse(array $args, array $withValue, array $flags = []): array
+{
+    $positional = [];
+    $options = [];
+    for ($i = 0; $i < count($args); $i++) {
+        $arg = $args[$i];
+        if (str_starts_with($arg, '--')) {
+            [$name, $value] = array_pad(explode('=', substr($arg, 2), 2), 2, null);
+            if (in_array($name, $flags, true)) {
+                $options[$name][] = '1';
+                continue;
+            }
+            if (!in_array($name, $withValue, true)) {
+                throw new ValidationError("unknown option --$name");
+            }
+            if ($value === null) {
+                if (!isset($args[$i + 1])) {
+                    throw new ValidationError("--$name needs a value");
+                }
+                $value = $args[++$i];
+            }
+            $options[$name][] = $value;
+        } else {
+            $positional[] = $arg;
+        }
+    }
+    return [$positional, $options];
+}
+
+/** @param list<string> $args */
+function serve(array $args): int
+{
+    [, $options] = parse($args, ['host', 'port']);
+    $host = $options['host'][0] ?? '127.0.0.1';
+    $port = (int) ($options['port'][0] ?? 8080);
+    if ($port < 1 || $port > 65535) {
+        throw new ValidationError('the port must be a number from 1 to 65535');
+    }
+    promptbook_library(); // create the library and its example prompts before the first page
+    $public = dirname(__DIR__) . '/public';
+    fwrite(STDOUT, "promptbook is running at http://$host:$port/ (Ctrl-C to stop)\n");
+    if (!in_array($host, ['127.0.0.1', 'localhost', '::1'], true) && getenv('PROMPTBOOK_PASSWORD') === false) {
+        fwrite(STDERR, "note: anyone who can reach this address can read and change your prompts; set PROMPTBOOK_PASSWORD\n");
+    }
+    $command = [PHP_BINARY, '-S', "$host:$port", '-t', $public, "$public/index.php"];
+    $process = proc_open($command, [STDIN, STDOUT, STDERR], $pipes);
+    return is_resource($process) ? proc_close($process) : 1;
+}
+
+/** @param list<string> $args */
+function list_prompts(array $args): int
+{
+    [$words] = parse($args, []);
+    $prompts = promptbook_library()->search(implode(' ', $words));
+    foreach ($prompts as $p) {
+        $vars = $p['variables'] ? implode(',', $p['variables']) : '-';
+        fwrite(STDOUT, "{$p['slug']}\tv{$p['version']}\t$vars\t{$p['title']}\n");
+    }
+    return 0;
+}
+
+/** @param list<string> $args */
+function get(array $args): int
+{
+    [$positional, $options] = parse($args, ['var', 'var-file', 'version'], ['allow-missing']);
+    if (count($positional) !== 1) {
+        throw new ValidationError('give one prompt slug, for example: promptbook get code-review --var language=Go');
+    }
+    $values = [];
+    foreach ($options['var'] ?? [] as $pair) {
+        if (!str_contains($pair, '=')) {
+            throw new ValidationError("--var needs NAME=VALUE, got $pair");
+        }
+        [$name, $value] = explode('=', $pair, 2);
+        $values[$name] = $value;
+    }
+    foreach ($options['var-file'] ?? [] as $pair) {
+        if (!str_contains($pair, '=')) {
+            throw new ValidationError("--var-file needs NAME=PATH, got $pair");
+        }
+        [$name, $path] = explode('=', $pair, 2);
+        $content = $path === '-' ? stream_get_contents(STDIN) : @file_get_contents($path);
+        if ($content === false) {
+            throw new ValidationError("cannot read $path");
+        }
+        $values[$name] = $content;
+    }
+    $version = isset($options['version']) ? (int) $options['version'][0] : null;
+    $prompt = promptbook_library()->find($positional[0], $version);
+    if ($prompt === null) {
+        throw new ValidationError($version ? "no version $version of {$positional[0]}" : "no prompt called {$positional[0]} (see promptbook list)");
+    }
+    $result = Template::render($prompt['body'], $values);
+    $unknown = array_diff(array_keys($values), $prompt['variables']);
+    if ($unknown) {
+        fwrite(STDERR, 'promptbook: note: the prompt has no ' . implode(', ', $unknown) . "\n");
+    }
+    if ($result['missing'] && !isset($options['allow-missing'])) {
+        return fail('missing ' . implode(', ', $result['missing']) . ' (add --var NAME=VALUE, or --allow-missing)', 1);
+    }
+    fwrite(STDOUT, $result['text'] . "\n");
+    return 0;
+}
+
+/** @param list<string> $args */
+function export(array $args): int
+{
+    [$positional] = parse($args, []);
+    $json = json_encode(promptbook_library()->export(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+    if (isset($positional[0])) {
+        if (file_put_contents($positional[0], $json) === false) {
+            throw new ValidationError("cannot write {$positional[0]}");
+        }
+        fwrite(STDERR, "wrote {$positional[0]}\n");
+    } else {
+        fwrite(STDOUT, $json);
+    }
+    return 0;
+}
+
+/** @param list<string> $args */
+function import(array $args): int
+{
+    [$positional] = parse($args, []);
+    if (count($positional) !== 1) {
+        throw new ValidationError('give the file to import');
+    }
+    $text = $positional[0] === '-' ? stream_get_contents(STDIN) : @file_get_contents($positional[0]);
+    $data = is_string($text) ? json_decode($text, true) : null;
+    if (!is_array($data)) {
+        throw new ValidationError("{$positional[0]} is not a JSON file");
+    }
+    $counts = promptbook_library()->import($data);
+    fwrite(STDOUT, "imported: {$counts['created']} new, {$counts['updated']} updated, {$counts['unchanged']} unchanged\n");
+    return 0;
+}
+
+exit(main(array_slice($argv, 1)));
