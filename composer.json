@@ -1,0 +1,18 @@
+{
+    "name": "zips/promptbook",
+    "description": "A self-hosted library for your AI prompts: variables you fill in, version history with diffs, a JSON API and a command line.",
+    "type": "project",
+    "license": "MIT",
+    "keywords": ["prompts", "prompt-engineering", "llm", "prompt-library", "self-hosted"],
+    "homepage": "https://github.com/zips/promptbook",
+    "require": {
+        "php": ">=8.1",
+        "ext-mbstring": "*",
+        "ext-pdo_sqlite": "*"
+    },
+    "bin": ["bin/promptbook"],
+    "scripts": {
+        "test": "php tests/run.php",
+        "serve": "php bin/promptbook serve"
+    }
+}
